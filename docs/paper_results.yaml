@@ -1,0 +1,5 @@
+# Table 1 of the paper (PSNR, SSIM, LPIPS), averaged over the scenes of each dataset.
+INGP (ref), unedited: {blender: [32.88, 0.968, 0.025], llff: [25.95, 0.786, 0.161], mip360: [27.32, 0.720, 0.278]}
+PaletteNeRF:          {blender: [29.92, 0.960, 0.038], llff: [24.02, 0.763, 0.200], mip360: [22.24, 0.666, 0.351]}
+RecolorNeRF:          {blender: [29.00, 0.943, 0.048], llff: [24.07, 0.714, 0.340]}
+IReNe:                {blender: [30.33, 0.959, 0.035], llff: [25.63, 0.783, 0.165], mip360: [26.80, 0.714, 0.292]}

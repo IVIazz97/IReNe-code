@@ -1,5 +1,4 @@
 import math
-import trimesh
 import numpy as np
 
 import torch
@@ -46,16 +45,16 @@ def sample_pdf(bins, weights, n_samples, det=False):
     return samples
 
 
-def plot_pointcloud(pc, color=None):
-    # pc: [N, 3]
-    # color: [N, 3/4]
-    print('[visualize points]', pc.shape, pc.dtype, pc.min(0), pc.max(0))
-    pc = trimesh.PointCloud(pc, color)
-    # axis
-    axes = trimesh.creation.axis(axis_length=4)
-    # sphere
-    sphere = trimesh.creation.icosphere(radius=1)
-    trimesh.Scene([pc, axes, sphere]).show()
+def scale_near_gradients(xyzs, rays_o, rays, radius, *values):
+    ''' Weaken the gradients of samples close to their camera by min(1, (distance / radius)^2). The values do not change.
+
+    Space near a camera is sampled densely but seen by few views, so it can fill with fog that only
+    explains these views. See Philip and Deschaintre, Floaters No More, EGSR 2023.
+    '''
+    origins = torch.zeros_like(xyzs)
+    raymarching.spread_ray_to_sample(rays_o, rays, origins)
+    w = ((xyzs - origins).norm(dim=-1) / radius).square().clamp(max=1) # [M]
+    return [v.detach() + w.view(-1, *[1] * (v.dim() - 1)) * (v - v.detach()) for v in values]
 
 
 class NeRFRenderer(nn.Module):
@@ -255,7 +254,7 @@ class NeRFRenderer(nn.Module):
         }
 
 
-    def run_cuda(self, rays_o, rays_d, rays_gt=None, dt_gamma=0, bg_color=None, perturb=False, force_all_rays=False, max_steps=1024, T_thresh=1e-4, **kwargs):
+    def run_cuda(self, rays_o, rays_d, rays_gt=None, dt_gamma=0, bg_color=None, perturb=False, force_all_rays=False, max_steps=1024, T_thresh=1e-4, grad_radius=0, **kwargs):
         # rays_o, rays_d: [B, N, 3], assumes B == 1
         # return: image: [B, N, 3], depth: [B, N]
 
@@ -288,9 +287,9 @@ class NeRFRenderer(nn.Module):
 
             xyzs, dirs, deltas, rays = raymarching.march_rays_train(rays_o, rays_d, self.bound, self.density_bitfield, self.cascade, self.grid_size, nears, fars, counter, self.mean_count, perturb, 128, force_all_rays, dt_gamma, max_steps)
 
-            #plot_pointcloud(xyzs.reshape(-1, 3).detach().cpu().numpy())
-            
             sigmas, rgbs = self(xyzs, dirs)
+            if grad_radius > 0: # only passed by the training of the base model
+                sigmas, rgbs = scale_near_gradients(xyzs, rays_o, rays, grad_radius, sigmas, rgbs)
 
             # density_outputs = self.density(xyzs) # [M,], use a dict since it may include extra things, like geo_feat for rgb.
             # sigmas = density_outputs['sigma']

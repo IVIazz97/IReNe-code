@@ -1,0 +1,9 @@
+This repository is built on PaletteNeRF (https://github.com/zfkuang/palettenerf), which is
+built on torch-ngp (https://github.com/ashawkey/torch-ngp). Both are released under the MIT License.
+
+Exceptions: scripts/data_utils/nerf_360_v2.py is adapted from multinerf (Copyright 2022 Google LLC) and
+licensed under the Apache License 2.0, see LICENSES/Apache-2.0.txt. scripts/data_utils/llff.py is adapted
+from NeRF (Copyright (c) 2020 bmild), MIT License with the same text as in LICENSE.
+
+scripts/llff2nerf.py converts LLFF poses as torch-ngp does; its geometric helpers were rewritten for this
+repository.

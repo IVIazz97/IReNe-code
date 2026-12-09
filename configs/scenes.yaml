@@ -1,0 +1,51 @@
+# Settings of the base Instant-NGP models. They are reused for neuron selection, recolouring and
+# evaluation, so that all stages march rays in exactly the same way.
+#
+# A scene is addressed as <dataset>/<scene>. Values are merged: defaults < dataset < scene.
+# The settings of drums, ficus, hotdog, lego, fern, flower, horns, orchids, bonsai, kitchen and
+# room (mip360) are those of PaletteNeRF. The other scenes reuse the settings of a similar scene.
+
+defaults:
+  bound: 2
+  density_thresh: 10
+  max_steps: 1024
+  num_rays: 4096
+  views_per_step: 16  # training images per step of the base model, num_rays is split over them. PaletteNeRF: 1
+  grad_radius: 0  # base model: weaken the gradients of samples closer to the camera than this. 0: off, as in the paper
+  lr: 0.01
+
+blender:
+  settings: {iters: 30000, scale: 0.8, offset: [0, 0, 0], min_near: 0.2, lambda_sparse: 0.05,
+             dt_gamma: 0, no_bg: false, filter_close_point: false}
+  scenes:
+    drums: {}
+    ficus: {}
+    hotdog: {}
+    lego: {}
+    mic: {}
+
+llff:
+  settings: {iters: 30000, scale: 0.16, offset: [0, 0, 1.5], min_near: 0.05, lambda_sparse: 0.05,
+             dt_gamma: 0.0078125, no_bg: true, filter_close_point: false}
+  scenes:
+    fern: {iters: 10000, scale: 0.25, min_near: 0.02}
+    flower: {iters: 10000, scale: 0.02, min_near: 0.2}
+    fortress: {}
+    horns: {}
+    leaves: {iters: 10000, scale: 0.02, min_near: 0.2}
+    orchids: {iters: 10000}
+    room: {iters: 10000, scale: 0.25, min_near: 0.02}
+    trex: {}
+
+mip360:
+  settings: {iters: 90000, scale: 0.12, offset: [0, 0, 0], min_near: 0.05, lambda_sparse: 0.01,
+             dt_gamma: 0.0078125, no_bg: true, filter_close_point: true,
+             grad_radius: 0.5}  # not in the paper: removes the fog near the cameras on bicycle and stump, see README
+  scenes:
+    bicycle: {}
+    bonsai: {scale: 0.16, min_near: 0.2, lambda_sparse: 0.0}
+    counter: {}
+    garden: {}
+    kitchen: {}
+    room: {scale: 0.13, offset: [0, 0, -0.5], lambda_sparse: 0.0}
+    stump: {}

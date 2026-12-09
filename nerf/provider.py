@@ -2,12 +2,9 @@ import os
 import cv2
 import glob
 import json
-from cv2 import transform
 import tqdm
 import numpy as np
 from scipy.spatial.transform import Slerp, Rotation
-
-import trimesh
 
 import torch
 from torch.utils.data import DataLoader
@@ -27,70 +24,6 @@ def nerf_matrix_to_ngp(pose, scale=0.33, offset=[0, 0, 0]):
     return new_pose
 
 
-def visualize_poses(poses, size=0.1):
-    # poses: [B, 4, 4]
-
-    axes = trimesh.creation.axis(axis_length=4)
-    box = trimesh.primitives.Box(extents=(2, 2, 2)).as_outline()
-    box.colors = np.array([[128, 128, 128]] * len(box.entities))
-    objects = [axes, box]
-
-    for pose in poses:
-        # a camera is visualized with 8 line segments.
-        pos = pose[:3, 3]
-        a = pos + size * pose[:3, 0] + size * pose[:3, 1] + size * pose[:3, 2]
-        b = pos - size * pose[:3, 0] + size * pose[:3, 1] + size * pose[:3, 2]
-        c = pos - size * pose[:3, 0] - size * pose[:3, 1] + size * pose[:3, 2]
-        d = pos + size * pose[:3, 0] - size * pose[:3, 1] + size * pose[:3, 2]
-
-        dir = (a + b + c + d) / 4 - pos
-        dir = dir / (np.linalg.norm(dir) + 1e-8)
-        o = pos + dir * 3
-
-        segs = np.array([[pos, a], [pos, b], [pos, c], [pos, d], [a, b], [b, c], [c, d], [d, a], [pos, o]])
-        segs = trimesh.load_path(segs)
-        objects.append(segs)
-
-    trimesh.Scene(objects).show()
-
-
-def rand_poses(size, device, radius=1, theta_range=[np.pi/3, 2*np.pi/3], phi_range=[0, 2*np.pi]):
-    ''' generate random poses from an orbit camera
-    Args:
-        size: batch size of generated poses.
-        device: where to allocate the output.
-        radius: camera radius
-        theta_range: [min, max], should be in [0, \pi]
-        phi_range: [min, max], should be in [0, 2\pi]
-    Return:
-        poses: [size, 4, 4]
-    '''
-    
-    def normalize(vectors):
-        return vectors / (torch.norm(vectors, dim=-1, keepdim=True) + 1e-10)
-
-    thetas = torch.rand(size, device=device) * (theta_range[1] - theta_range[0]) + theta_range[0]
-    phis = torch.rand(size, device=device) * (phi_range[1] - phi_range[0]) + phi_range[0]
-
-    centers = torch.stack([
-        radius * torch.sin(thetas) * torch.sin(phis),
-        radius * torch.cos(thetas),
-        radius * torch.sin(thetas) * torch.cos(phis),
-    ], dim=-1) # [B, 3]
-
-    # lookat
-    forward_vector = - normalize(centers)
-    up_vector = torch.FloatTensor([0, -1, 0]).to(device).unsqueeze(0).repeat(size, 1) # confused at the coordinate system...
-    right_vector = normalize(torch.cross(forward_vector, up_vector, dim=-1))
-    up_vector = normalize(torch.cross(right_vector, forward_vector, dim=-1))
-
-    poses = torch.eye(4, dtype=torch.float, device=device).unsqueeze(0).repeat(size, 1, 1)
-    poses[:, :3, :3] = torch.stack((right_vector, up_vector, forward_vector), dim=-1)
-    poses[:, :3, 3] = centers
-
-    return poses
-
-
 class NeRFDataset:
     def __init__(self, opt, device, type='train', downscale=1, n_test=10):
         super().__init__()
@@ -108,8 +41,6 @@ class NeRFDataset:
 
         self.training = self.type in ['train', 'all', 'trainval']
         self.num_rays = self.opt.num_rays if self.training else -1
-
-        self.rand_pose = opt.rand_pose
 
         # auto-detect transforms.json and split mode.
         if os.path.exists(os.path.join(self.root_path, 'transforms.json')):
@@ -200,11 +131,8 @@ class NeRFDataset:
                 if self.mode == 'blender' and '.' not in os.path.basename(f_path):
                     f_path += '.png' # so silly...
 
-                # there are non-exist paths in fox...
-                # if not os.path.exists(f_path):
-                #     continue
                 if not os.path.exists(f_path) and type != 'video':
-                    continue
+                    raise FileNotFoundError(f'{f_path} is listed in the {type} split but does not exist')
                 
                 pose = np.array(f['transform_matrix'], dtype=np.float32) # [4, 4]
                 pose = nerf_matrix_to_ngp(pose, scale=self.scale, offset=self.offset)
@@ -244,12 +172,6 @@ class NeRFDataset:
         else:
             self.error_map = None
 
-        # [debug] uncomment to view all training poses.
-        # visualize_poses(self.poses.numpy())
-
-        # [debug] uncomment to view examples of randomly generated poses.
-        # visualize_poses(rand_poses(100, self.device, radius=self.radius).cpu().numpy())
-
         if self.preload:
             self.poses = self.poses.to(self.device)
             if self.images is not None and len(self.images) > 0:
@@ -281,26 +203,35 @@ class NeRFDataset:
         self.intrinsics = np.array([fl_x, fl_y, cx, cy])
 
 
+    def sample_views(self, num_views):
+        ''' one training batch: num_rays rays, split evenly over num_views random images (an image may repeat) '''
+        per_view = self.num_rays // num_views
+        assert per_view * num_views == self.num_rays, 'num_rays must be a multiple of views_per_step'
+        views = torch.randint(len(self.poses), [num_views]).repeat_interleave(per_view) # [N]
+        rows = torch.randint(self.H, [self.num_rays])
+        cols = torch.randint(self.W, [self.num_rays])
+
+        fx, fy, cx, cy = self.intrinsics
+        d = torch.stack([(cols + 0.5 - cx) / fx, (rows + 0.5 - cy) / fy, torch.ones(self.num_rays)], dim=-1).float()
+        d = torch.nn.functional.normalize(d, dim=-1).to(self.device)
+        poses = self.poses[views.to(self.poses.device)].to(self.device) # [N, 4, 4]
+        views, rows, cols = (x.to(self.images.device) for x in (views, rows, cols))
+
+        return {
+            'H': self.H,
+            'W': self.W,
+            'rays_o': poses[None, :, :3, 3],
+            'rays_d': torch.einsum('nij,nj->ni', poses[:, :3, :3], d)[None],
+            'images': self.images[views, rows, cols].to(self.device)[None], # [1, N, 3/4]
+        }
+
     def collate(self, index):
 
+        # An epoch is still one step per training image, but the images of a step are drawn at random.
+        if self.training and self.opt.views_per_step > 1:
+            return self.sample_views(self.opt.views_per_step)
+
         B = len(index) # a list of length 1
-
-        # random pose without gt images.
-        if self.rand_pose == 0 or index[0] >= len(self.poses):
-
-            poses = rand_poses(B, self.device, radius=self.radius)
-
-            # sample a low-resolution but full image for CLIP
-            s = np.sqrt(self.H * self.W / self.num_rays) # only in training, assert num_rays > 0
-            rH, rW = int(self.H / s), int(self.W / s)
-            rays = get_rays(poses, self.intrinsics / s, rH, rW, -1)
-
-            return {
-                'H': rH,
-                'W': rW,
-                'rays_o': rays['rays_o'],
-                'rays_d': rays['rays_d'],    
-            }
 
         poses = self.poses[index].to(self.device) # [B, 4, 4]
 
@@ -331,8 +262,6 @@ class NeRFDataset:
 
     def dataloader(self):
         size = len(self.poses)
-        if self.training and self.rand_pose > 0:
-            size += size // self.rand_pose # index >= size means we use random pose.
         loader = DataLoader(list(range(size)), batch_size=1, collate_fn=self.collate, shuffle=self.training, num_workers=0)
         loader._data = self # an ugly fix... we need to access error_map & poses in trainer.
         loader.has_gt = self.images is not None

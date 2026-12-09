@@ -6,10 +6,7 @@ from torch.autograd import Function
 from torch.autograd.function import once_differentiable
 from torch.cuda.amp import custom_bwd, custom_fwd 
 
-try:
-    import _shencoder as _backend
-except ImportError:
-    from .backend import _backend
+import _shencoder as _backend # compiled extension, see the install instructions
 
 class _sh_encoder(Function):
     @staticmethod

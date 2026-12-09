@@ -1,30 +1,20 @@
 import os
 import glob
 import tqdm
-import math
-import imageio
 import random
-import warnings
 import tensorboardX
 
 import numpy as np
-import pandas as pd
 
 import time
-from datetime import datetime
 
 import cv2
-import matplotlib.pyplot as plt
 
 import torch
 import torch.nn as nn
 import torch.optim as optim
-import torch.nn.functional as F
 import torch.distributed as dist
-from torch.utils.data import Dataset, DataLoader
 
-import trimesh
-import mcubes
 from rich.console import Console
 from torch_ema import ExponentialMovingAverage
 
@@ -159,62 +149,6 @@ def seed_everything(seed):
     torch.cuda.manual_seed(seed)
     #torch.backends.cudnn.deterministic = True
     #torch.backends.cudnn.benchmark = True
-
-
-def torch_vis_2d(x, renormalize=False):
-    # x: [3, H, W] or [1, H, W] or [H, W]
-    import matplotlib.pyplot as plt
-    import numpy as np
-    import torch
-    
-    if isinstance(x, torch.Tensor):
-        if len(x.shape) == 3:
-            x = x.permute(1,2,0).squeeze()
-        x = x.detach().cpu().numpy()
-        
-    print(f'[torch_vis_2d] {x.shape}, {x.dtype}, {x.min()} ~ {x.max()}')
-    
-    x = x.astype(np.float32)
-    
-    # renormalize
-    if renormalize:
-        x = (x - x.min(axis=0, keepdims=True)) / (x.max(axis=0, keepdims=True) - x.min(axis=0, keepdims=True) + 1e-8)
-
-    plt.imshow(x)
-    plt.show()
-
-
-def extract_fields(bound_min, bound_max, resolution, query_func, S=128):
-
-    X = torch.linspace(bound_min[0], bound_max[0], resolution).split(S)
-    Y = torch.linspace(bound_min[1], bound_max[1], resolution).split(S)
-    Z = torch.linspace(bound_min[2], bound_max[2], resolution).split(S)
-
-    u = np.zeros([resolution, resolution, resolution], dtype=np.float32)
-    with torch.no_grad():
-        for xi, xs in enumerate(X):
-            for yi, ys in enumerate(Y):
-                for zi, zs in enumerate(Z):
-                    xx, yy, zz = custom_meshgrid(xs, ys, zs)
-                    pts = torch.cat([xx.reshape(-1, 1), yy.reshape(-1, 1), zz.reshape(-1, 1)], dim=-1) # [S, 3]
-                    val = query_func(pts).reshape(len(xs), len(ys), len(zs)).detach().cpu().numpy() # [S, 1] --> [x, y, z]
-                    u[xi * S: xi * S + len(xs), yi * S: yi * S + len(ys), zi * S: zi * S + len(zs)] = val
-    return u
-
-
-def extract_geometry(bound_min, bound_max, resolution, threshold, query_func):
-    #print('threshold: {}'.format(threshold))
-    u = extract_fields(bound_min, bound_max, resolution, query_func)
-
-    #print(u.shape, u.max(), u.min(), np.percentile(u, 50))
-    
-    vertices, triangles = mcubes.marching_cubes(u, threshold)
-
-    b_max_np = bound_max.detach().cpu().numpy()
-    b_min_np = bound_min.detach().cpu().numpy()
-
-    vertices = vertices / (resolution - 1.0) * (b_max_np - b_min_np)[None, :] + b_min_np[None, :]
-    return vertices, triangles
 
 
 class PSNRMeter:
@@ -375,7 +309,6 @@ class Trainer(object):
         self.scheduler_update_every_step = scheduler_update_every_step
         self.device = device if device is not None else torch.device(f'cuda:{local_rank}' if torch.cuda.is_available() else 'cpu')
         self.console = Console()
-        self.val_len = 10
 
         model.to(self.device)
         if self.world_size > 1:
@@ -459,11 +392,6 @@ class Trainer(object):
                 self.log(f"[INFO] Loading {self.use_checkpoint} ...")
                 self.load_checkpoint(self.use_checkpoint)
         
-        # clip loss prepare
-        if opt.rand_pose >= 0: # =0 means only using CLIP loss, >0 means a hybrid mode.
-            from nerf.clip_utils import CLIPLoss
-            self.clip_loss = CLIPLoss(self.device)
-            self.clip_loss.prepare_text([self.opt.clip_text]) # only support one text prompt now...
 
 
     def __del__(self):
@@ -486,23 +414,6 @@ class Trainer(object):
 
         rays_o = data['rays_o'] # [B, N, 3]
         rays_d = data['rays_d'] # [B, N, 3]
-
-        # if there is no gt image, we train with CLIP loss.
-        # if 'images' not in data:
-
-        #     B, N = rays_o.shape[:2]
-        #     H, W = data['H'], data['W']
-
-        #     # currently fix white bg, MUST force all rays!
-        #     outputs = self.model.render(rays_o, rays_d, staged=False, bg_color=None, perturb=True, force_all_rays=True, **vars(self.opt))
-        #     pred_rgb = outputs['image'].reshape(B, H, W, 3).permute(0, 3, 1, 2).contiguous()
-
-        #     # [debug] uncomment to plot the images used in train_step
-        #     #torch_vis_2d(pred_rgb[0])
-
-        #     loss = self.clip_loss(pred_rgb)
-            
-        #     return pred_rgb, None, loss
 
         images = data['images'] # [B, N, 3/4]
 
@@ -612,46 +523,6 @@ class Trainer(object):
 
         return pred_rgb, pred_depth, gt_rgb, loss
 
-    # moved out bg_color and perturb for more flexible control...
-    def test_step(self, data, bg_color=None, perturb=False):  
-
-        rays_o = data['rays_o'] # [B, N, 3]
-        rays_d = data['rays_d'] # [B, N, 3]
-        H, W = data['H'], data['W']
-
-        if bg_color is not None:
-            bg_color = bg_color.to(self.device)
-
-        outputs = self.model.render(rays_o, rays_d, staged=True, bg_color=bg_color, perturb=perturb, **vars(self.opt))
-
-        pred_rgb = outputs['image'].reshape(-1, H, W, 3)
-        pred_depth = outputs['depth'].reshape(-1, H, W)
-
-        return pred_rgb, pred_depth
-
-
-    def save_mesh(self, save_path=None, resolution=256, threshold=10):
-
-        if save_path is None:
-            save_path = os.path.join(self.workspace, 'meshes', f'{self.name}_{self.epoch}.ply')
-
-        self.log(f"==> Saving mesh to {save_path}")
-
-        os.makedirs(os.path.dirname(save_path), exist_ok=True)
-
-        def query_func(pts):
-            with torch.no_grad():
-                with torch.cuda.amp.autocast(enabled=self.fp16):
-                    sigma = self.model.density(pts.to(self.device))['sigma']
-            return sigma
-
-        vertices, triangles = extract_geometry(self.model.aabb_infer[:3], self.model.aabb_infer[3:], resolution=resolution, threshold=threshold, query_func=query_func)
-
-        mesh = trimesh.Trimesh(vertices, triangles, process=False) # important, process=True leads to seg fault...
-        mesh.export(save_path)
-
-        self.log(f"==> Finished saving mesh.")
-
     ### ------------------------------
 
     def train(self, train_loader, valid_loader, max_epochs):
@@ -671,10 +542,11 @@ class Trainer(object):
 
             self.train_one_epoch(train_loader)
 
-            if self.workspace is not None and self.local_rank == 0:
+            # saving a full checkpoint after every (short) epoch is slow, so only do it at evaluation epochs and at the end.
+            if self.workspace is not None and self.local_rank == 0 and (epoch % self.eval_interval == 0 or epoch == max_epochs):
                 self.save_checkpoint(full=True, best=False)
 
-            if self.epoch % self.eval_interval == 0:
+            if valid_loader is not None and self.epoch % self.eval_interval == 0:
                 self.evaluate_one_epoch(valid_loader)
                 self.save_checkpoint(full=False, best=True)
 
@@ -685,177 +557,6 @@ class Trainer(object):
         self.use_tensorboardX, use_tensorboardX = False, self.use_tensorboardX
         self.evaluate_one_epoch(loader, name)
         self.use_tensorboardX = use_tensorboardX
-
-    def test(self, loader, save_path=None, name=None, write_video=True, selected_idx=None):
-
-        if save_path is None:
-            save_path = os.path.join(self.workspace, 'results')
-
-        if name is None:
-            name = f'{self.name}_ep{self.epoch:04d}'
-
-        os.makedirs(save_path, exist_ok=True)
-        
-        self.log(f"==> Start Test, save results to {save_path}")
-
-        pbar = tqdm.tqdm(total=len(loader) * loader.batch_size, bar_format='{percentage:3.0f}% {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}]')
-        self.model.eval()
-
-        if write_video:
-            all_preds = []
-            all_preds_depth = []
-
-        with torch.no_grad():
-
-            for i, data in enumerate(loader):
-                if selected_idx is not None and i != selected_idx:
-                    continue
-                with torch.cuda.amp.autocast(enabled=self.fp16):
-                    preds, preds_depth = self.test_step(data)
-
-                if self.opt.color_space == 'linear':
-                    preds = linear_to_srgb(preds)
-
-                pred = preds[0].detach().cpu().numpy()
-                pred = (pred * 255).astype(np.uint8)
-
-                pred_depth = preds_depth[0].detach().cpu().numpy()
-                pred_depth = (pred_depth * 255).astype(np.uint8)
-
-                if write_video:
-                    all_preds.append(pred)
-                    all_preds_depth.append(pred_depth)
-                else:
-                    cv2.imwrite(os.path.join(save_path, f'{name}_{i:04d}_rgb.png'), cv2.cvtColor(pred, cv2.COLOR_RGB2BGR))
-                    cv2.imwrite(os.path.join(save_path, f'{name}_{i:04d}_depth.png'), pred_depth)
-
-                pbar.update(loader.batch_size)
-        
-        if write_video:
-            all_preds = np.stack(all_preds, axis=0)
-            all_preds_depth = np.stack(all_preds_depth, axis=0)
-            all_preds = all_preds[:, :all_preds.shape[1]//2*2, :all_preds.shape[2]//2*2]
-            all_preds_depth = all_preds_depth[:, :all_preds_depth.shape[1]//2*2, :all_preds_depth.shape[2]//2*2]
-            imageio.mimwrite(os.path.join(save_path, f'{name}_rgb.mp4'), all_preds, fps=25, quality=8, macro_block_size=1)
-            imageio.mimwrite(os.path.join(save_path, f'{name}_depth.mp4'), all_preds_depth, fps=25, quality=8, macro_block_size=1)
-
-        self.log(f"==> Finished Test.")
-    
-    # [GUI] just train for 16 steps, without any other overhead that may slow down rendering.
-    def train_gui(self, train_loader, step=16):
-
-        self.model.train()
-
-        total_loss = torch.tensor([0], dtype=torch.float32, device=self.device)
-        
-        loader = iter(train_loader)
-
-        # mark untrained grid
-        if self.global_step == 0:
-            self.model.mark_untrained_grid(train_loader._data.poses, train_loader._data.intrinsics)
-        
-        self.lambda_sparse = self.opt.lambda_sparse 
-        
-        for _ in range(step):
-            
-            # mimic an infinite loop dataloader (in case the total dataset is smaller than step)
-            try:
-                data = next(loader)
-            except StopIteration:
-                loader = iter(train_loader)
-                data = next(loader)
-
-            # update grid every 16 steps
-            if self.model.cuda_ray and self.global_step % self.opt.update_extra_interval == 0:
-                with torch.cuda.amp.autocast(enabled=self.fp16):
-                    self.model.update_extra_state()
-            
-            self.global_step += 1
-
-            self.optimizer.zero_grad()
-
-            with torch.cuda.amp.autocast(enabled=self.fp16):
-                preds, truths, loss = self.train_step(data)
-         
-            self.scaler.scale(loss).backward()
-            self.scaler.step(self.optimizer)
-            self.scaler.update()
-            
-            if self.scheduler_update_every_step:
-                self.lr_scheduler.step()
-
-            total_loss += loss.detach()
-
-        if self.ema is not None:
-            self.ema.update()
-
-        average_loss = total_loss.item() / step
-
-        if not self.scheduler_update_every_step:
-            if isinstance(self.lr_scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau):
-                self.lr_scheduler.step(average_loss)
-            else:
-                self.lr_scheduler.step()
-
-        outputs = {
-            'loss': average_loss,
-            'lr': self.optimizer.param_groups[0]['lr'],
-        }
-        
-        return outputs
-
-    
-    # [GUI] test on a single image
-    def test_gui(self, pose, intrinsics, W, H, bg_color=None, spp=1, downscale=1):
-        
-        # render resolution (may need downscale to for better frame rate)
-        rH = int(H * downscale)
-        rW = int(W * downscale)
-        intrinsics = intrinsics * downscale
-
-        pose = torch.from_numpy(pose).unsqueeze(0).to(self.device)
-
-        rays = get_rays(pose, intrinsics, rH, rW, -1)
-
-        data = {
-            'rays_o': rays['rays_o'],
-            'rays_d': rays['rays_d'],
-            'H': rH,
-            'W': rW,
-        }
-        
-        self.model.eval()
-
-        if self.ema is not None:
-            self.ema.store()
-            self.ema.copy_to()
-
-        with torch.no_grad():
-            with torch.cuda.amp.autocast(enabled=self.fp16):
-                # here spp is used as perturb random seed! (but not perturb the first sample)
-                preds, preds_depth = self.test_step(data, bg_color=bg_color, perturb=False if spp == 1 else spp)
-
-        if self.ema is not None:
-            self.ema.restore()
-
-        # interpolation to the original resolution
-        if downscale != 1:
-            # TODO: have to permute twice with torch...
-            preds = F.interpolate(preds.permute(0, 3, 1, 2), size=(H, W), mode='nearest').permute(0, 2, 3, 1).contiguous()
-            preds_depth = F.interpolate(preds_depth.unsqueeze(1), size=(H, W), mode='nearest').squeeze(1)
-
-        if self.opt.color_space == 'linear':
-            preds = linear_to_srgb(preds)
-
-        pred = preds[0].detach().cpu().numpy()
-        pred_depth = preds_depth[0].detach().cpu().numpy()
-
-        outputs = {
-            'image': pred,
-            'depth': pred_depth,
-        }
-
-        return outputs
 
     def train_one_epoch(self, loader):
         self.log(f"==> Start Training Epoch {self.epoch}, lr={self.optimizer.param_groups[0]['lr']:.6f} ...")
@@ -954,7 +655,7 @@ class Trainer(object):
 
         self.model.eval()
 
-        data_len = min(len(loader), self.val_len)
+        data_len = len(loader)
 
         if self.ema is not None:
             self.ema.store()
@@ -968,8 +669,6 @@ class Trainer(object):
 
             for data in loader:    
                 self.local_step += 1
-                if self.local_step == data_len+1:
-                    break
 
                 with torch.cuda.amp.autocast(enabled=self.fp16):
                     preds, preds_depth, truths, loss = self.eval_step(data)
@@ -1045,41 +744,6 @@ class Trainer(object):
 
         self.log(f"++> Evaluate epoch {self.epoch} Finished.")
 
-    def sample_rays(self, loader, save_path=None, name=None, write_video=True):
-
-        if save_path is None:
-            save_path = os.path.join(self.workspace, 'results')
-
-        if name is None:
-            name = f'{self.name}_ep{self.epoch:04d}'
-
-        os.makedirs(save_path, exist_ok=True)
-        
-        self.log(f"==> Start Test, save results to {save_path}")
-
-        pbar = tqdm.tqdm(total=len(loader) * loader.batch_size, bar_format='{percentage:3.0f}% {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}]')
-        self.model.eval()
-
-        all_preds = []
-        all_preds_depth = []
-
-        with torch.no_grad():
-
-            for i, data in enumerate(loader):
-
-                with torch.cuda.amp.autocast(enabled=self.fp16):
-                    preds, preds_depth = self.test_step(data)
-
-                if self.opt.color_space == 'linear':
-                    preds = linear_to_srgb(preds)
-
-                pred = preds[0]
-                pred_depth = preds_depth[0]
-                pbar.update(loader.batch_size)
-        
- 
- 
-
     def save_checkpoint(self, name=None, full=False, best=False, remove_old=True):
 
         if name is None:
@@ -1110,13 +774,15 @@ class Trainer(object):
 
             if remove_old:
                 self.stats["checkpoints"].append(file_path)
-
-                if len(self.stats["checkpoints"]) > self.max_keep_ckpt:
-                    old_ckpt = self.stats["checkpoints"].pop(0)
-                    if os.path.exists(old_ckpt):
-                        os.remove(old_ckpt)
+                old_ckpts = self.stats["checkpoints"][:-self.max_keep_ckpt]
+                del self.stats["checkpoints"][:-self.max_keep_ckpt]
 
             torch.save(state, file_path)
+
+            if remove_old: # only after the new one has been written
+                for old_ckpt in old_ckpts:
+                    if os.path.exists(old_ckpt) and old_ckpt != file_path:
+                        os.remove(old_ckpt)
 
         else:    
             if len(self.stats["results"]) > 0:

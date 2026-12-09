@@ -1,3 +1,4 @@
+# Adapted from load_llff.py of NeRF (https://github.com/bmild/nerf), MIT License, Copyright (c) 2020 bmild.
 import numpy as np
 
 
