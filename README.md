@@ -87,13 +87,6 @@ python evaluate.py $SCENE --base output/base/$SCENE --recolor output/irene/seed0
 [slurm/](slurm) has array jobs for all scenes. `python make_tables.py output` prints the table
 below. It also needs the base model evaluated: `python evaluate.py $SCENE --base output/base/$SCENE`.
 
-## Trained models
-
-The base models of our first run (weights only, about 70 MB per scene) are in
-[this Drive folder](https://drive.google.com/drive/folders/1DB6rMbTGR7y76dNeOvCGl9sRNG45-t-Y), one zip per dataset.
-They come from this reimplementation, not from the paper. To skip `main_nerf.py`, unzip them into `output/` and pass
-`--base output/irene_base_models_run1/$SCENE` to the other scripts.
-
 ## Results
 
 Table 1 of the paper, averaged over the scenes of each dataset. *This code* is the mean of three runs, each with newly
